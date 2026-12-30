@@ -31,7 +31,7 @@ main{width:100%;height:100%;height:100dvh;display:flex;align-items:center;justif
   <canvas id="crt" width="474" height="350" aria-hidden="true"></canvas>
  </div>
 </main>
-<button id="sound" type="button" aria-pressed="false" aria-label="Включить тестовый тон 1000 Гц" hidden><span class="lamp" aria-hidden="true"></span><span id="soundLabel">Звук 1000 Гц: выкл.</span></button>
+<button id="sound" type="button" aria-pressed="false" aria-label="Включить звук" hidden><span class="lamp" aria-hidden="true"></span><span id="soundLabel">Звук: выкл.</span></button>
 <script>
 (() => {
  'use strict';
@@ -42,8 +42,8 @@ main{width:100%;height:100%;height:100dvh;display:flex;align-items:center;justif
  const reduced=matchMedia('(prefers-reduced-motion: reduce)');
  const noise=document.createElement('canvas');noise.width=158;noise.height=117;
  const nc=noise.getContext('2d',{alpha:false}), pixels=nc.createImageData(noise.width,noise.height);
- let epoch=performance.now(),lastDraw=0,lastLoss=false,enabled=false,audioContext=null,oscillator=null,gain=null, lastAudible=false;
- let running=false;
+ let epoch=performance.now(),lastDraw=0,lastLoss=false,enabled=false,audioContext=null,oscillator=null,gain=null,noiseGain=null,lastTone=-1,lastNoise=-1;
+ let running=false,busy=false,lastReduced=false;
  function randomNoise(){
   const p=pixels.data;
   for(let i=0;i<p.length;i+=4){const x=48+Math.random()*165|0;p[i]=p[i+1]=p[i+2]=x;p[i+3]=255;}
@@ -71,18 +71,63 @@ main{width:100%;height:100%;height:100dvh;display:flex;align-items:center;justif
   ctx.fillStyle='rgba(0,0,0,.13)';for(let y=0;y<H;y+=3)ctx.fillRect(0,y,W,1);
   crt.style.opacity=String(Math.max(0,edge));
  }
- function tone(on){
-  if(!gain||!audioContext||lastAudible===on)return;
-  lastAudible=on;const t=audioContext.currentTime;
-  gain.gain.cancelScheduledValues(t);gain.gain.setTargetAtTime(on ? .028 : 0,t,.035);
+ // The original 1 kHz oscillator runs continuously. Reception loss
+ // attenuates the carrier and introduces band-limited analog hiss and crackle.
+ function initAudio(){
+  audioContext=new AudioCtor();
+  oscillator=audioContext.createOscillator();gain=audioContext.createGain();
+  oscillator.type='sine';oscillator.frequency.value=1000;gain.gain.value=0;
+  oscillator.connect(gain);gain.connect(audioContext.destination);oscillator.start();
+  const sr=audioContext.sampleRate;
+  const buffer=audioContext.createBuffer(1,Math.floor(sr*4),sr);
+  const samples=buffer.getChannelData(0);
+  let slowly=0,pulse=0;
+  for(let i=0;i<samples.length;i++){
+   const white=2*Math.random()-1;
+   slowly=.92*slowly+.08*white;
+   if(Math.random()<18/sr)pulse=(Math.random()<.5?-1:1)*(.35+Math.random()*.55);
+   pulse*=.965;
+   samples[i]=Math.max(-1,Math.min(1,.70*white+.48*slowly+pulse));
+  }
+  const staticSource=audioContext.createBufferSource();
+  staticSource.buffer=buffer;staticSource.loop=true;
+  const high=audioContext.createBiquadFilter();high.type='highpass';high.frequency.value=230;high.Q.value=.7;
+  const low=audioContext.createBiquadFilter();low.type='lowpass';low.frequency.value=4700;low.Q.value=.65;
+  noiseGain=audioContext.createGain();noiseGain.gain.value=0;
+  staticSource.connect(high);high.connect(low);low.connect(noiseGain);noiseGain.connect(audioContext.destination);
+  staticSource.start();
+ }
+ function levels(toneLevel,noiseLevel,immediate=false){
+  if(!gain||!noiseGain||!audioContext)return;
+  const t=audioContext.currentTime;
+  const update=(param,value)=>{
+   param.cancelScheduledValues(t);
+   if(immediate)param.setValueAtTime(value,t);
+   else param.setTargetAtTime(value,t,.020);
+  };
+  if(immediate||Math.abs(lastTone-toneLevel)>.00008){update(gain.gain,toneLevel);lastTone=toneLevel;}
+  if(immediate||Math.abs(lastNoise-noiseLevel)>.00008){update(noiseGain.gain,noiseLevel);lastNoise=noiseLevel;}
+ }
+ function syncAudio(phase,loss){
+  if(!enabled||document.hidden||!audioContext||audioContext.state!=='running'){levels(0,0);return;}
+  if(!loss){levels(.028,0);return;}
+  const elapsed=phase-TABLE,u=elapsed/LOSS;
+  const edge=Math.max(0,Math.min(1,elapsed/240,(LOSS-elapsed)/300));
+  const strength=edge*edge*(3-2*edge);
+  const flutter=.77+.13*Math.sin(u*43)+.10*Math.sin(u*97+.7);
+  const carrier=.002+.0015*(.5+.5*Math.sin(u*58));
+  levels(.028*(1-strength)+carrier*strength,.16*strength*flutter);
  }
  function tick(t){
-  if(document.hidden){tone(false);running=false;return;}
-  const phase=(t-epoch)%CYCLE,loss=phase>=TABLE&&!reduced.matches;
-  if(loss){if(t-lastDraw>=42||!lastLoss){drawLoss(phase-TABLE);lastDraw=t;}}
-  else if(lastLoss){crt.style.opacity='0';}
-  lastLoss=loss;
-  tone(enabled&&!loss&&!document.hidden);
+  if(document.hidden){levels(0,0,true);running=false;return;}
+  const elapsed=Math.max(0,t-epoch),phase=elapsed%CYCLE,loss=phase>=TABLE;
+  if(loss){
+   if(reduced.matches){
+    if(!lastLoss||!lastReduced){randomNoise();ctx.imageSmoothingEnabled=false;ctx.drawImage(noise,0,0,W,H);crt.style.opacity='1';}
+   }else if(t-lastDraw>=42||!lastLoss||lastReduced){drawLoss(phase-TABLE);lastDraw=t;}
+  }else if(lastLoss){crt.style.opacity='0';}
+  lastLoss=loss;lastReduced=reduced.matches;
+  syncAudio(phase,loss);
   requestAnimationFrame(tick);
  }
  function start(){
@@ -91,23 +136,27 @@ main{width:100%;height:100%;height:100dvh;display:flex;align-items:center;justif
  }
  if(image.complete)start();else image.addEventListener('load',start,{once:true});
  document.addEventListener('visibilitychange',()=>{
-   if(document.hidden){tone(false);if(audioContext)audioContext.suspend().catch(()=>{});}
+   if(document.hidden){levels(0,0,true);if(audioContext)audioContext.suspend().catch(()=>{});}
    else{if(enabled&&audioContext)audioContext.resume().catch(()=>{});start();}
  });
  const AudioCtor=window.AudioContext||window.webkitAudioContext;
  if(AudioCtor){button.hidden=false;button.addEventListener('click',async()=>{
+   if(busy)return;
+   busy=true;
    try{
-    if(!audioContext){
-     audioContext=new AudioCtor();oscillator=audioContext.createOscillator();gain=audioContext.createGain();
-     oscillator.type='sine';oscillator.frequency.value=1000;gain.gain.value=0;
-     oscillator.connect(gain);gain.connect(audioContext.destination);oscillator.start();
-    }
-    if(!enabled){await audioContext.resume();enabled=true;tone(!lastLoss);}
-    else{enabled=false;tone(false);}
-    button.setAttribute('aria-pressed',String(enabled));button.setAttribute('aria-label',(enabled?'Выключить':'Включить')+' тестовый тон 1000 Гц');
-    label.textContent='Звук 1000 Гц: '+(enabled?'вкл.':'выкл.');
-   }catch(e){enabled=false;tone(false);label.textContent='Звук недоступен';button.setAttribute('aria-pressed','false');}
+    if(!audioContext)initAudio();
+    if(!enabled){
+     await audioContext.resume();
+     enabled=true;
+     const phase=Math.max(0,performance.now()-epoch)%CYCLE;
+     syncAudio(phase,phase>=TABLE);
+    }else{enabled=false;levels(0,0,true);}
+    button.setAttribute('aria-pressed',String(enabled));button.setAttribute('aria-label',(enabled?'Выключить':'Включить')+' звук');
+    label.textContent='Звук: '+(enabled?'вкл.':'выкл.');
+   }catch(e){enabled=false;levels(0,0,true);label.textContent='Звук недоступен';button.setAttribute('aria-pressed','false');}
+   finally{busy=false;}
  });}
+
 })();
 </script>
 </body></html>
